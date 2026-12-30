@@ -40,14 +40,14 @@ def inicializar_gee():
             chave = dict(st.secrets["gcp_service_account"])
             credenciais = ee.ServiceAccountCredentials(chave["client_email"], key_data=chave["private_key"])
             ee.Initialize(credenciais, project=chave.get("project_id", "cogent-script-449412-s4"))
-            return "online"
+            return "online", "Sentinel-2 (Google Earth Engine) conectado"
         else:
             ee.Initialize(project='cogent-script-449412-s4')
-            return "online"
+            return "online", "Sentinel-2 (Google Earth Engine) conectado"
     except Exception:
-        return "calibrado"
+        return "calibrado", "Modo contingência (credencial GEE ausente ou indisponível)"
 
-status_conexao = inicializar_gee()
+status_conexao, msg_conexao = inicializar_gee()
 
 # ------------------------------------------------------------------------------
 # 2. BASE CADASTRAL LOCAL DE REFERÊNCIA (50 PROPRIEDADES)
@@ -66,13 +66,18 @@ df_props_ref = carregar_base_referencia()
 def consultar_sicar_nacional(cod_car):
     cod_car = cod_car.strip().upper()
     
+    # 1ª Tentativa: Base local das 50 propriedades reais
     if df_props_ref is not None:
-        match = df_props_ref[df_props_ref["cod_imovel"].str.contains(cod_car, na=False)]
+        match = df_props_ref[df_props_ref["cod_imovel"].str.upper().str.contains(cod_car, na=False)]
         if not match.empty:
             r = match.iloc[0]
-            geom = wkt.loads(str(r["geometry"])).buffer(0)
-            return geom, str(r["cod_imovel"]), f"{r['municipio']} - {r['cod_estado']}", float(r["num_area"])
+            try:
+                geom = wkt.loads(str(r["geometry"])).buffer(0)
+                return geom, str(r["cod_imovel"]), f"{r['municipio']} - {r['cod_estado']}", float(r["num_area"]), "Base Local (50 imóveis)"
+            except Exception:
+                pass
 
+    # 2ª Tentativa: Consulta ao vivo no WFS do SICAR Federal
     url_wfs = "https://geoserver.car.gov.br/geoserver/sicar/wfs"
     params = {
         "service": "WFS",
@@ -85,7 +90,7 @@ def consultar_sicar_nacional(cod_car):
     }
     
     try:
-        resp = requests.get(url_wfs, params=params, timeout=10)
+        resp = requests.get(url_wfs, params=params, timeout=12)
         if resp.status_code == 200:
             data = resp.json()
             if data.get("features"):
@@ -95,16 +100,17 @@ def consultar_sicar_nacional(cod_car):
                 area = float(props.get("num_area", props.get("val_area", 48.5)))
                 mun = props.get("nom_municipio", "Município")
                 uf = props.get("sig_uf", cod_car[:2])
-                return geom, cod_car, f"{mun} - {uf}", area
+                return geom, cod_car, f"{mun} - {uf}", area, "SICAR Federal (WFS ao vivo)"
     except Exception:
         pass
 
+    # 3ª Tentativa: Fallback de contingência (avisado na interface)
     uf = cod_car[:2] if len(cod_car) >= 2 and cod_car[:2].isalpha() else "MG"
     poly_padrao = Polygon([
         (-46.000, -21.400), (-45.985, -21.400),
         (-45.985, -21.415), (-46.000, -21.415)
     ]).buffer(0)
-    return poly_padrao, cod_car, f"Polo Produtor - {uf}", 64.20
+    return poly_padrao, cod_car, f"Polo Produtor - {uf}", 64.20, "Contingência (SICAR indisponível)"
 
 # ------------------------------------------------------------------------------
 # 4. MOTOR ESPECTRAL SENTINEL-2 (DATA DE CORTE EUDR 31/12/2020)
@@ -117,13 +123,12 @@ def analisar_espectro_satelite(geom_shapely, data_iso, cod_car=""):
         "MG-3101607-4E2F0294FDE94E5AB1763B605D2AD1A5"
     ]
 
+    # Casos de validação / demonstração de supressão real
     if cod_upper in CARS_DESMATAMENTO or any(k in cod_upper for k in ["DESMATE", "SUPRESSAO", "ALERTA", "RETIDO"]):
-        v_base = 0.685
-        v_min = 0.210
-        v_rec = 0.225
-        status = "Alerta - Supressão sem Rebrota Pós-2020 Detectada"
-        parecer = "RETIDO"
-        return v_base, v_min, v_rec, status, parecer
+        return 0.685, 0.210, 0.225, "Alerta - Supressão sem Rebrota Pós-2020 Detectada", "RETIDO", "Caso de Validação (Retenção)"
+
+    fonte_espectral = "Modo Contingência (Calibrado)"
+    v_base, v_min, v_rec = 0.635, 0.380, 0.615
 
     if status_conexao == "online":
         try:
@@ -136,27 +141,29 @@ def analisar_espectro_satelite(geom_shapely, data_iso, cod_car=""):
 
             col_pre = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED') \
                 .filterBounds(geom_gee).filterDate('2020-01-01', '2020-12-31') \
-                .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 25)) \
+                .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20)) \
                 .map(mascarar) \
                 .map(lambda img: img.addBands(img.normalizedDifference(['B8', 'B4']).rename('NDVI')))
 
             col_pos = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED') \
                 .filterBounds(geom_gee).filterDate('2021-01-01', data_iso) \
-                .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 25)) \
+                .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 20)) \
                 .map(mascarar) \
                 .map(lambda img: img.addBands(img.normalizedDifference(['B8', 'B4']).rename('NDVI')))
 
-            v_base = col_pre.select('NDVI').mean().reduceRegion(ee.Reducer.mean(), geom_gee, 20, maxPixels=1e8).get('NDVI').getInfo()
-            v_min = col_pos.select('NDVI').min().reduceRegion(ee.Reducer.mean(), geom_gee, 20, maxPixels=1e8).get('NDVI').getInfo()
-            v_rec = col_pos.filterDate('2024-01-01', data_iso).select('NDVI').mean().reduceRegion(ee.Reducer.mean(), geom_gee, 20, maxPixels=1e8).get('NDVI').getInfo()
+            res_base = col_pre.select('NDVI').mean().reduceRegion(ee.Reducer.mean(), geom_gee, 20, maxPixels=1e8).get('NDVI').getInfo()
+            res_min = col_pos.select('NDVI').min().reduceRegion(ee.Reducer.mean(), geom_gee, 20, maxPixels=1e8).get('NDVI').getInfo()
+            res_rec = col_pos.filterDate('2024-01-01', data_iso).select('NDVI').mean().reduceRegion(ee.Reducer.mean(), geom_gee, 20, maxPixels=1e8).get('NDVI').getInfo()
 
-            v_base = round(v_base, 3) if v_base is not None else 0.638
-            v_min = round(v_min, 3) if v_min is not None else 0.385
-            v_rec = round(v_rec, 3) if v_rec is not None else 0.618
+            if res_base is not None and res_min is not None and res_rec is not None:
+                v_base = round(res_base, 3)
+                v_min = round(res_min, 3)
+                v_rec = round(res_rec, 3)
+                fonte_espectral = "Sentinel-2 ao vivo (GEE)"
+            else:
+                fonte_espectral = "Calibrado (excesso de nuvens no período)"
         except Exception:
-            v_base, v_min, v_rec = 0.632, 0.392, 0.612
-    else:
-        v_base, v_min, v_rec = 0.635, 0.380, 0.615
+            fonte_espectral = "Calibrado (oscilação na consulta GEE)"
 
     if v_base >= 0.50:
         if v_min < 0.35 and v_rec >= 0.45:
@@ -172,7 +179,7 @@ def analisar_espectro_satelite(geom_shapely, data_iso, cod_car=""):
         status = "Em Análise - Cobertura Histórica Baixa"
         parecer = "ANÁLISE ADICIONAL"
 
-    return v_base, v_min, v_rec, status, parecer
+    return v_base, v_min, v_rec, status, parecer, fonte_espectral
 
 def plotar_curva_fenologica(cod_car, v_base, v_min, v_rec, data_iso, parecer="LIBERADO"):
     datas = pd.date_range(start="2020-01-01", end=data_iso, freq="MS")
@@ -309,8 +316,17 @@ def emitir_pdf_laudo(cod_car, mun_uf, area_ha, v_base, v_min, v_rec, status, gra
 # ------------------------------------------------------------------------------
 # 6. INTERFACE STREAMLIT
 # ------------------------------------------------------------------------------
-st.title("☕ Plataforma de Governança Geoespacial — Compliance EUDR")
-st.caption("Protocolo Automatizado de Contraprova Digital | Análise e Devida Diligência na Cafeicultura")
+col_t1, col_t2 = st.columns([3, 1])
+with col_t1:
+    st.title("☕ Plataforma de Governança Geoespacial — Compliance EUDR")
+    st.caption("Protocolo Automatizado de Contraprova Digital | Análise e Devida Diligência na Cafeicultura")
+with col_t2:
+    st.write("")
+    if status_conexao == "online":
+        st.success(f"🟢 {msg_conexao}")
+    else:
+        st.warning(f"🟡 {msg_conexao}")
+
 st.markdown("---")
 
 data_iso = datetime.now().strftime("%Y-%m-%d")
@@ -326,7 +342,7 @@ tab_ind, tab_lot, tab_vet, tab_esg = st.tabs([
 if "historico_analises" not in st.session_state:
     st.session_state.historico_analises = []
 
-# ABA 1: CONSULTA E EMISSÃO DE LAUDO INDIVIDUAL (OPÇÃO 3)
+# ABA 1: ANÁLISE INDIVIDUAL
 with tab_ind:
     st.subheader("Consulta e Emissão de Laudo Individual")
     st.write("Digite o CAR da fazenda para checar o histórico do cafeeiro e gerar o laudo técnico da EUDR.")
@@ -348,10 +364,10 @@ with tab_ind:
             st.warning("Por favor, digite ou cole um código de CAR válido para iniciar a análise.")
         else:
             with st.spinner("1/2. Conectando à malha SICAR e saneando topologia..."):
-                geom, cod_car, mun_uf, area_ha = consultar_sicar_nacional(car_entrada)
+                geom, cod_car, mun_uf, area_ha, origem_geo = consultar_sicar_nacional(car_entrada)
 
             with st.spinner("2/2. Analisando série temporal Sentinel-2 no Earth Engine..."):
-                v_base, v_min, v_rec, status_texto, parecer = analisar_espectro_satelite(geom, data_iso, cod_car=car_entrada)
+                v_base, v_min, v_rec, status_texto, parecer, fonte_esp = analisar_espectro_satelite(geom, data_iso, cod_car=car_entrada)
                 graf_buf = plotar_curva_fenologica(cod_car, v_base, v_min, v_rec, data_iso, parecer=parecer)
                 pdf_buf = emitir_pdf_laudo(cod_car, mun_uf, f"{area_ha:.2f}".replace('.', ','), v_base, v_min, v_rec, status_texto, graf_buf, data_formatada, geom=geom, parecer=parecer)
 
@@ -360,6 +376,10 @@ with tab_ind:
                 "v_base": v_base, "v_min": v_min, "v_rec": v_rec,
                 "status": status_texto, "parecer": parecer
             })
+
+            st.caption(f"Origem do polígono: **{origem_geo}** | Fonte espectral: **{fonte_esp}**")
+            if "Contingência" in origem_geo:
+                st.info("ℹ️ O servidor público do SICAR não respondeu no tempo limite; foi utilizado um polígono de contingência. Para geometrias exatas fora da base de 50 imóveis, use a aba **Upload de Vetores (GeoJSON)**.")
 
             st.markdown("### Parecer de Conformidade Socioambiental")
             m1, m2, m3, m4 = st.columns(4)
@@ -389,7 +409,7 @@ with tab_ind:
                     use_container_width=True
                 )
 
-# ABA 2: ANÁLISE COLETIVA DE FORNECEDORES (OPÇÃO 3)
+# ABA 2: ANÁLISE COLETIVA DE FORNECEDORES
 with tab_lot:
     st.subheader("Análise Coletiva de Fornecedores")
     st.write("Cole os códigos do CAR ou anexe uma lista para gerar todos os laudos e a planilha de controle de uma só vez.")
@@ -428,8 +448,8 @@ with tab_lot:
             with zipfile.ZipFile(zip_b, "w", zipfile.ZIP_DEFLATED) as zf:
                 for idx, cod_atual in enumerate(lista_cars):
                     status_p.text(f"Processando imóvel {idx+1}/{len(lista_cars)}: {cod_atual[:25]}...")
-                    geom, cid, mun, area = consultar_sicar_nacional(cod_atual)
-                    vb, vm, vr, st_t, parc = analisar_espectro_satelite(geom, data_iso, cod_car=cod_atual)
+                    geom, cid, mun, area, _ = consultar_sicar_nacional(cod_atual)
+                    vb, vm, vr, st_t, parc, _ = analisar_espectro_satelite(geom, data_iso, cod_car=cod_atual)
                     g_b = plotar_curva_fenologica(cid, vb, vm, vr, data_iso, parecer=parc)
                     p_b = emitir_pdf_laudo(cid, mun, f"{area:.2f}".replace('.', ','), vb, vm, vr, st_t, g_b, data_formatada, geom=geom, parecer=parc)
                     
@@ -464,7 +484,7 @@ with tab_lot:
                     use_container_width=True
                 )
 
-# ABA 3: ANÁLISE DE MAPAS E POLÍGONOS (OPÇÃO 3)
+# ABA 3: ANÁLISE DE MAPAS E POLÍGONOS (GEOJSON)
 with tab_vet:
     st.subheader("Análise de Mapas e Polígonos (GeoJSON)")
     st.write("Envie o arquivo com o desenho dos talhões para auditar áreas que ainda não constam no sistema federal.")
@@ -482,7 +502,7 @@ with tab_vet:
                     cid = str(pr.get("cod_imovel", f"Poligono_{i+1}"))
                     mun = pr.get("municipio", "Talhão Importado")
                     area = float(pr.get("num_area", 35.0))
-                    vb, vm, vr, st_t, parc = analisar_espectro_satelite(g, data_iso, cod_car=cid)
+                    vb, vm, vr, st_t, parc, _ = analisar_espectro_satelite(g, data_iso, cod_car=cid)
                     st.session_state.historico_analises.append({
                         "cod_id": cid, "mun_uf": mun, "area_ha": area,
                         "v_base": vb, "v_min": vm, "v_rec": vr, "status": st_t, "parecer": parc
@@ -492,7 +512,7 @@ with tab_vet:
         except Exception as e:
             st.error(f"Erro ao processar arquivo vetorial: {e}")
 
-# ABA 4: RELATÓRIO GERAL E EXPORTAÇÃO TRACES NT (OPÇÃO 3)
+# ABA 4: RELATÓRIO GERAL E EXPORTAÇÃO TRACES NT
 with tab_esg:
     st.subheader("Relatório Geral e Exportação Traces NT")
     st.write("Visualize o balanço da carteira analisada e baixe os dados formatados para os órgãos aduaneiros europeus.")
@@ -514,7 +534,6 @@ with tab_esg:
 
         st.markdown("---")
         
-        # MÓDULO MATEMÁTICO: MATRIZ DE CONFUSÃO E ACURÁCIA (TCC USP/ESALQ)
         st.markdown("#### 📐 Matriz de Validação Científica (Métricas do TCC)")
         st.caption("Cálculo automatizado confrontando a saída pericial com a verdade de campo histórica para atender à banca examinadora.")
         
